@@ -20,6 +20,9 @@
  */
 
 #include <iostream>
+#include <fstream>
+#include <string>
+#include <ctime>
 
 #include <freerdp/api.h>
 #include <freerdp/scancode.h>
@@ -31,7 +34,34 @@ struct demo_custom_data
 {
 	proxyPluginsManager* mgr;
 	int somesetting;
+	std::ofstream* log_file;  // Add log file for session recording
+	std::string session_id;    // Add session ID
 };
+
+// Helper functions for session recording
+static std::string generate_session_id()
+{
+	time_t now = time(nullptr);
+	char timestamp[64];
+	strftime(timestamp, sizeof(timestamp), "%Y%m%d_%H%M%S", localtime(&now));
+	return std::string("session_") + timestamp + "_" + std::to_string(now % 1000);
+}
+
+static void write_session_header(std::ofstream* log_file, const std::string& session_id, 
+                                const char* channel_name, UINT16 channel_id, 
+                                size_t data_len, bool is_client)
+{
+	if (log_file && log_file->is_open()) {
+		time_t now = time(nullptr);
+		char timestamp[64];
+		strftime(timestamp, sizeof(timestamp), "%Y-%m-%d %H:%M:%S", localtime(&now));
+		
+		*log_file << "[" << timestamp << "] [" << session_id << "] "
+		          << (is_client ? "CLIENT->SERVER" : "SERVER->CLIENT")
+		          << " Channel: " << channel_name << " [0x" << std::hex << channel_id << std::dec << "] "
+		          << "Data: " << data_len << " bytes" << std::endl;
+	}
+}
 
 static constexpr char plugin_name[] = "demo";
 static constexpr char plugin_desc[] = "this is a test plugin";
@@ -43,8 +73,16 @@ static BOOL demo_plugin_unload([[maybe_unused]] proxyPlugin* plugin)
 	std::cout << "C++ demo plugin: unloading..." << std::endl;
 
 	/* Here we have to free up our custom data storage. */
-	if (plugin)
-		delete static_cast<struct demo_custom_data*>(plugin->custom);
+	if (plugin) {
+		auto custom = static_cast<struct demo_custom_data*>(plugin->custom);
+		if (custom) {
+			if (custom->log_file && custom->log_file->is_open()) {
+				custom->log_file->close();
+			}
+			delete custom->log_file;
+		}
+		delete custom;
+	}
 
 	return TRUE;
 }
@@ -164,6 +202,27 @@ static BOOL demo_server_post_connect([[maybe_unused]] proxyPlugin* plugin,
 	WINPR_ASSERT(custom);
 
 	WLog_INFO(TAG, "called");
+	
+	// Initialize session recording
+	auto custom_data = static_cast<struct demo_custom_data*>(plugin->custom);
+	if (custom_data) {
+		custom_data->session_id = generate_session_id();
+		std::string filename = custom_data->session_id + ".log";
+		custom_data->log_file = new std::ofstream(filename, std::ios::out | std::ios::binary);
+		if (custom_data->log_file && custom_data->log_file->is_open()) {
+			WLog_INFO(TAG, "Session recording started: %s", filename.c_str());
+			
+			// Log what we're capturing
+			time_t now = time(nullptr);
+			char timestamp[64];
+			strftime(timestamp, sizeof(timestamp), "%Y-%m-%d %H:%M:%S", localtime(&now));
+			*custom_data->log_file << "[" << timestamp << "] [" << custom_data->session_id << "] "
+			                      << "SESSION_START: Recording all channel data" << std::endl;
+		} else {
+			WLog_ERR(TAG, "Failed to create session log file: %s", filename.c_str());
+		}
+	}
+	
 	return TRUE;
 }
 
@@ -188,6 +247,7 @@ static BOOL demo_server_channels_init([[maybe_unused]] proxyPlugin* plugin,
 	WINPR_ASSERT(custom);
 
 	WLog_INFO(TAG, "called");
+	
 	return TRUE;
 }
 
@@ -212,6 +272,14 @@ static BOOL demo_server_session_end([[maybe_unused]] proxyPlugin* plugin,
 	WINPR_ASSERT(custom);
 
 	WLog_INFO(TAG, "called");
+	
+	// Close session recording
+	auto custom_data = static_cast<struct demo_custom_data*>(plugin->custom);
+	if (custom_data && custom_data->log_file && custom_data->log_file->is_open()) {
+		custom_data->log_file->close();
+		WLog_INFO(TAG, "Session recording ended: %s", custom_data->session_id.c_str());
+	}
+	
 	return TRUE;
 }
 
@@ -231,6 +299,19 @@ static BOOL demo_filter_keyboard_event([[maybe_unused]] proxyPlugin* plugin,
 
 	if (event_data == nullptr)
 		return FALSE;
+
+	// Record keyboard event
+	auto custom_data = static_cast<struct demo_custom_data*>(plugin->custom);
+	if (custom_data && custom_data->log_file && custom_data->log_file->is_open()) {
+		time_t now = time(nullptr);
+		char timestamp[64];
+		strftime(timestamp, sizeof(timestamp), "%Y-%m-%d %H:%M:%S", localtime(&now));
+		
+		*custom_data->log_file << "[" << timestamp << "] [" << custom_data->session_id << "] "
+		                       << "KEYBOARD: scan_code=0x" << std::hex << event_data->rdp_scan_code 
+		                       << std::dec << " flags=" << event_data->flags << std::endl;
+		custom_data->log_file->flush();
+	}
 
 	if (event_data->rdp_scan_code == RDP_SCANCODE_KEY_B)
 	{
@@ -279,6 +360,20 @@ static BOOL demo_mouse_event([[maybe_unused]] proxyPlugin* plugin,
 	WINPR_ASSERT(event_data);
 
 	WLog_INFO(TAG, "called %p", event_data);
+	
+	// Record mouse event
+	auto custom_data = static_cast<struct demo_custom_data*>(plugin->custom);
+	if (custom_data && custom_data->log_file && custom_data->log_file->is_open()) {
+		time_t now = time(nullptr);
+		char timestamp[64];
+		strftime(timestamp, sizeof(timestamp), "%Y-%m-%d %H:%M:%S", localtime(&now));
+		
+		*custom_data->log_file << "[" << timestamp << "] [" << custom_data->session_id << "] "
+		                       << "MOUSE: x=" << event_data->x << " y=" << event_data->y 
+		                       << " flags=0x" << std::hex << event_data->flags << std::dec << std::endl;
+		custom_data->log_file->flush();
+	}
+	
 	return TRUE;
 }
 
@@ -307,6 +402,21 @@ static BOOL demo_client_channel_data([[maybe_unused]] proxyPlugin* plugin,
 
 	WLog_INFO(TAG, "%s [0x%04" PRIx16 "] got %" PRIuz, channel->channel_name, channel->channel_id,
 	          channel->data_len);
+	
+	// Record client channel data
+	auto custom_data = static_cast<struct demo_custom_data*>(plugin->custom);
+	if (custom_data && custom_data->log_file && custom_data->log_file->is_open()) {
+		write_session_header(custom_data->log_file, custom_data->session_id, 
+		                    channel->channel_name, channel->channel_id, channel->data_len, true);
+		
+		// Write the actual data
+		custom_data->log_file->write((char*)channel->data, channel->data_len);
+		*custom_data->log_file << std::endl;
+		
+	} else {
+		WLog_WARN(TAG, "Session recording not initialized for client channel data");
+	}
+
 	return TRUE;
 }
 
@@ -322,6 +432,21 @@ static BOOL demo_server_channel_data([[maybe_unused]] proxyPlugin* plugin,
 
 	WLog_WARN(TAG, "%s [0x%04" PRIx16 "] got %" PRIuz, channel->channel_name, channel->channel_id,
 	          channel->data_len);
+	
+	// Record server channel data
+	auto custom_data = static_cast<struct demo_custom_data*>(plugin->custom);
+	if (custom_data && custom_data->log_file && custom_data->log_file->is_open()) {
+		write_session_header(custom_data->log_file, custom_data->session_id, 
+		                    channel->channel_name, channel->channel_id, channel->data_len, false);
+		
+		// Write the actual data
+		custom_data->log_file->write((char*)channel->data, channel->data_len);
+		*custom_data->log_file << std::endl;
+		
+	} else {
+		WLog_WARN(TAG, "Session recording not initialized for server channel data");
+	}
+
 	return TRUE;
 }
 
@@ -336,6 +461,19 @@ static BOOL demo_dynamic_channel_create([[maybe_unused]] proxyPlugin* plugin,
 	WINPR_ASSERT(channel);
 
 	WLog_WARN(TAG, "%s [0x%04" PRIx16 "]", channel->channel_name, channel->channel_id);
+	
+	// Record dynamic channel creation
+	auto custom_data = static_cast<struct demo_custom_data*>(plugin->custom);
+	if (custom_data && custom_data->log_file && custom_data->log_file->is_open()) {
+		write_session_header(custom_data->log_file, custom_data->session_id, 
+		                    channel->channel_name, channel->channel_id, 
+		                    channel->data_len, true);
+		
+		// Write the actual data
+		custom_data->log_file->write(reinterpret_cast<const char*>(channel->data), channel->data_len);
+		custom_data->log_file->flush();
+	}
+	
 	return TRUE;
 }
 
@@ -461,6 +599,7 @@ BOOL proxy_module_entry_point(proxyPluginsManager* plugins_manager, void* userda
 
 	custom->mgr = plugins_manager;
 	custom->somesetting = 42;
+	custom->log_file = nullptr;  // Initialize log file pointer
 
 	plugin.custom = custom;
 	plugin.userdata = userdata;

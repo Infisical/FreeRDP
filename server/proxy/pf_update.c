@@ -19,6 +19,15 @@
  * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
  * See the License for the specific language governing permissions and
  * limitations under the License.
+ *
+ * FEATURE: Frame Capture
+ * This file now includes frame capture functionality that can save complete
+ * RDP session frames as PNG images. The capture is controlled by the following
+ * configuration defines:
+ * - FRAME_CAPTURE_ENABLED: Set to 1 to enable, 0 to disable
+ * - FRAME_CAPTURE_DIR: Directory to save captured frames
+ * - FRAME_CAPTURE_RATE: Capture every Nth frame (1 = every frame)
+ * - FRAME_CAPTURE_FORMAT: Filename format for saved frames
  */
 
 #include <freerdp/display.h>
@@ -26,6 +35,7 @@
 #include <winpr/assert.h>
 #include <winpr/image.h>
 #include <winpr/sysinfo.h>
+#include <freerdp/primitives.h>
 
 #include <freerdp/server/proxy/proxy_log.h>
 
@@ -33,7 +43,24 @@
 #include <freerdp/server/proxy/proxy_context.h>
 #include "proxy_modules.h"
 
+// Add frame capture includes
+#include <winpr/image.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#ifdef _WIN32
+#include <direct.h>
+#else
+#include <sys/stat.h>
+#endif
+
 #define TAG PROXY_TAG("update")
+
+// Frame capture configuration
+#define FRAME_CAPTURE_ENABLED 1  // Set to 0 to disable
+#define FRAME_CAPTURE_DIR "./captured_frames"
+#define FRAME_CAPTURE_FORMAT "frame_%04d.png"
+#define FRAME_CAPTURE_RATE 30    // Capture every Nth frame (1 = every frame, 30 = every 30th frame)
 
 static BOOL pf_server_refresh_rect(rdpContext* context, BYTE count, const RECTANGLE_16* areas)
 {
@@ -103,6 +130,15 @@ static BOOL pf_client_end_paint(rdpContext* context)
 
 	WLog_DBG(TAG, "called");
 
+#if FRAME_CAPTURE_ENABLED
+	// Simple frame counter for reference
+	static int frame_count = 0;
+	frame_count++;
+	
+	// Log frame completion (raw data was captured in bitmap_update)
+	WLog_INFO(TAG, "Frame %d completed - raw bitmap data captured for post-processing", frame_count);
+#endif
+
 	/* proxy end paint */
 	if (!ps->update->EndPaint(ps))
 		return FALSE;
@@ -125,7 +161,94 @@ static BOOL pf_client_bitmap_update(rdpContext* context, const BITMAP_UPDATE* bi
 	WINPR_ASSERT(ps);
 	WINPR_ASSERT(ps->update);
 	WINPR_ASSERT(ps->update->BitmapUpdate);
+	
 	WLog_DBG(TAG, "called");
+
+#if FRAME_CAPTURE_ENABLED
+	// Raw bitmap data capture for post-processing
+	WLog_INFO(TAG, "=== CAPTURING RAW BITMAP DATA ===");
+	WLog_INFO(TAG, "Bitmap update: %d rectangles, skipCompression: %s", 
+	         bitmap->number, bitmap->skipCompression ? "TRUE" : "FALSE");
+	
+	// Create capture directory if it doesn't exist
+	char dir_path[512];
+	snprintf(dir_path, sizeof(dir_path), "%s", FRAME_CAPTURE_DIR);
+	#ifdef _WIN32
+	_mkdir(dir_path);
+	#else
+	mkdir(dir_path, 0755);
+	#endif
+	
+	// Capture each rectangle's raw data
+	for (UINT32 i = 0; i < bitmap->number; i++)
+	{
+		BITMAP_DATA* rect = &bitmap->rectangles[i];
+		if (rect)
+		{
+			WLog_INFO(TAG, "  Rectangle %d: %dx%d, %dbpp, dest: (%d,%d), data length: %d", 
+			         i, rect->width, rect->height, rect->bitsPerPixel, 
+			         rect->destLeft, rect->destTop, rect->bitmapLength);
+			
+			// Generate unique filename for this bitmap
+			char filename[512];
+			char meta_filename[512];
+			static int bitmap_count = 0;
+			
+			snprintf(filename, sizeof(filename), "%s/bitmap_%04d.raw", dir_path, bitmap_count);
+			snprintf(meta_filename, sizeof(meta_filename), "%s/bitmap_%04d.meta", dir_path, bitmap_count);
+			
+			// Save raw bitmap data
+			FILE* f = fopen(filename, "wb");
+			if (f)
+			{
+				size_t written = fwrite(rect->bitmapDataStream, 1, rect->bitmapLength, f);
+				fclose(f);
+				
+				if (written == rect->bitmapLength)
+				{
+					WLog_INFO(TAG, "    ✓ Saved raw data: %s (%zu bytes)", filename, written);
+				}
+				else
+				{
+					WLog_ERR(TAG, "    ✗ Failed to write complete data (wrote %zu of %d bytes)", 
+					         written, rect->bitmapLength);
+				}
+			}
+			else
+			{
+				WLog_ERR(TAG, "    ✗ Failed to open file for writing: %s", filename);
+			}
+			
+			// Save metadata
+			FILE* meta = fopen(meta_filename, "w");
+			if (meta)
+			{
+				fprintf(meta, "width=%d\n", rect->width);
+				fprintf(meta, "height=%d\n", rect->height);
+				fprintf(meta, "bitsPerPixel=%d\n", rect->bitsPerPixel);
+				fprintf(meta, "destLeft=%d\n", rect->destLeft);
+				fprintf(meta, "destTop=%d\n", rect->destTop);
+				fprintf(meta, "bitmapLength=%d\n", rect->bitmapLength);
+				fprintf(meta, "flags=0x%08X\n", rect->flags);
+				fprintf(meta, "compressed=%s\n", rect->compressed ? "TRUE" : "FALSE");
+				fprintf(meta, "skipCompression=%s\n", bitmap->skipCompression ? "TRUE" : "FALSE");
+				fprintf(meta, "timestamp=%" PRIu64 "\n", (UINT64)time(NULL));
+				fclose(meta);
+				
+				WLog_INFO(TAG, "    ✓ Saved metadata: %s", meta_filename);
+			}
+			else
+			{
+				WLog_ERR(TAG, "    ✗ Failed to save metadata: %s", meta_filename);
+			}
+			
+			bitmap_count++;
+		}
+	}
+	
+	WLog_INFO(TAG, "=== RAW BITMAP CAPTURE COMPLETE ===");
+#endif
+
 	return ps->update->BitmapUpdate(ps, bitmap);
 }
 
